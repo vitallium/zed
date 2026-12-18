@@ -9,6 +9,7 @@ use globset::{Glob, GlobSetBuilder};
 use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
+use theme_settings::{ThemeStyleContent, deserialize_user_theme};
 use walkdir::WalkDir;
 
 const THEME_CONTENT_PATH: &str = "crates/settings_content/src/theme.rs";
@@ -21,8 +22,6 @@ const BACKGROUND_APPEARANCE_VALUES: [&str; 5] = [
     "mica_backdrop",
     "mica_alt_backdrop",
 ];
-
-const NON_COLOR_STYLE_KEYS: [&str; 2] = ["accents", "players"];
 
 const SKIPPED_DIRECTORIES: [&str; 3] = [".git", "target", "node_modules"];
 
@@ -183,9 +182,12 @@ fn run() -> Result<i32> {
 
     let mut file_reports = Vec::new();
     for path in theme_files {
+        let content = fs::read_to_string(&path)
+            .with_context(|| format!("failed to read theme file {}", path.display()))?;
         let report = analyze_theme_file(
             &repo_root,
             &path,
+            &content,
             &key_sets,
             &syntax_expected,
             deprecated_mode,
@@ -517,14 +519,16 @@ fn expected_syntax_keys(key_sets: &KeySets, level: SyntaxLevel) -> BTreeSet<Stri
 fn analyze_theme_file(
     repo_root: &Path,
     path: &Path,
+    content: &str,
     key_sets: &KeySets,
     expected_syntax: &BTreeSet<String>,
     deprecated_mode: DeprecatedMode,
 ) -> Result<FileReport> {
-    let content = fs::read_to_string(path)
-        .with_context(|| format!("failed to read theme file {}", path.display()))?;
+    let family = deserialize_user_theme(content.as_bytes())
+        .with_context(|| format!("failed to parse theme file {}", path.display()))?;
 
-    let value: Value = serde_json_lenient::from_str(&content)
+    // Deserialization drops unknown style keys, which the coverage report still needs.
+    let value: Value = serde_json_lenient::from_str(content)
         .with_context(|| format!("failed to parse theme file {}", path.display()))?;
 
     let themes = value
@@ -539,12 +543,9 @@ fn analyze_theme_file(
 
     let mut theme_reports = Vec::new();
 
-    for (index, theme_value) in themes.iter().enumerate() {
-        let theme_name = theme_value
-            .get("name")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| format!("theme[{index}]"));
+    for (theme, theme_value) in family.themes.into_iter().zip(themes) {
+        let theme_name = theme.name;
+        validate_collection_colors(&theme_name, &theme.style)?;
 
         let style = theme_value
             .get("style")
@@ -555,7 +556,7 @@ fn analyze_theme_file(
         let mut syntax_keys = BTreeSet::new();
 
         for (key, val) in style {
-            if NON_COLOR_STYLE_KEYS.contains(&key.as_str()) {
+            if matches!(key.as_str(), "accents" | "players") {
                 continue;
             }
             if key == "syntax" {
@@ -632,12 +633,39 @@ fn analyze_theme_file(
     })
 }
 
-fn validate_color(theme_name: &str, subject: &str, value: &Value) -> Result<()> {
+fn validate_color(theme_name: &str, subject: &str, color: &str) -> Result<()> {
+    theme::try_parse_color(color)
+        .with_context(|| format!("theme '{theme_name}' {subject} has invalid color '{color}'"))?;
+    Ok(())
+}
+
+fn validate_color_value(theme_name: &str, subject: &str, value: &Value) -> Result<()> {
+    if value.is_null() {
+        return Ok(());
+    }
     let color = value.as_str().ok_or_else(|| {
         anyhow!("theme '{theme_name}' {subject} must be a color string, found {value}")
     })?;
-    theme::try_parse_color(color)
-        .with_context(|| format!("theme '{theme_name}' {subject} has invalid color '{color}'"))?;
+    validate_color(theme_name, subject, color)
+}
+
+fn validate_collection_colors(theme_name: &str, style: &ThemeStyleContent) -> Result<()> {
+    for (index, accent) in style.accents.iter().enumerate() {
+        if let Some(color) = &accent.0 {
+            validate_color(theme_name, &format!("accents[{index}]"), color)?;
+        }
+    }
+    for (index, player) in style.players.iter().enumerate() {
+        for (field, color) in [
+            ("cursor", &player.cursor),
+            ("background", &player.background),
+            ("selection", &player.selection),
+        ] {
+            if let Some(color) = color {
+                validate_color(theme_name, &format!("players[{index}].{field}"), color)?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -659,21 +687,23 @@ fn validate_non_syntax_value(theme_name: &str, key: &str, value: &Value) -> Resu
         return Ok(());
     }
 
-    validate_color(theme_name, &format!("key '{key}'"), value)
+    validate_color_value(theme_name, &format!("key '{key}'"), value)
 }
 
 fn validate_syntax_style(theme_name: &str, capture: &str, value: &Value) -> Result<()> {
-    let Some(style) = value.as_object() else {
-        return Ok(());
-    };
-    let Some(color) = style.get("color") else {
-        return Ok(());
-    };
-    if color.is_null() {
-        return Ok(());
+    let style = value.as_object().ok_or_else(|| {
+        anyhow!("theme '{theme_name}' syntax capture '{capture}' must be an object")
+    })?;
+    for field in ["color", "background_color"] {
+        if let Some(color) = style.get(field) {
+            validate_color_value(
+                theme_name,
+                &format!("syntax capture '{capture}' field '{field}'"),
+                color,
+            )?;
+        }
     }
-
-    validate_color(theme_name, &format!("syntax capture '{capture}'"), color)
+    Ok(())
 }
 
 fn find_covering_ancestor(capture: &str, syntax_keys: &BTreeSet<String>) -> Option<String> {
@@ -1036,17 +1066,61 @@ pub normal: Option<ThemeColor>,";
     }
 
     #[test]
+    fn rejects_malformed_styles_and_invalid_nested_colors() {
+        let key_sets = KeySets {
+            expected_non_syntax: BTreeSet::new(),
+            deprecated_non_syntax: BTreeSet::new(),
+            syntax_core: BTreeSet::new(),
+            syntax_observed: BTreeSet::new(),
+        };
+        let invalid_styles = [
+            r##"{"syntax":{"function":"#ffffff"}}"##,
+            r#"{"syntax":null}"#,
+            r#"{"syntax":{"function":{"background_color":"invalid"}}}"#,
+            r#"{"syntax":{"function":{"background_color":42}}}"#,
+            r#"{"accents":["invalid"]}"#,
+            r#"{"players":[{"cursor":"invalid"}]}"#,
+            r#"{"players":[{"background":"invalid"}]}"#,
+            r#"{"players":[{"selection":"invalid"}]}"#,
+        ];
+        let accepted: Vec<_> = invalid_styles
+            .into_iter()
+            .filter(|style| {
+                let content = format!(
+                    r#"{{"name":"Demo","author":"Test","themes":[{{"name":"Demo","appearance":"dark","style":{style}}}]}}"#
+                );
+                analyze_theme_file(
+                    Path::new("/"),
+                    Path::new("/theme.json"),
+                    &content,
+                    &key_sets,
+                    &BTreeSet::new(),
+                    DeprecatedMode::Exclude,
+                )
+                .is_ok()
+            })
+            .collect();
+        assert!(accepted.is_empty(), "accepted invalid styles: {accepted:?}");
+    }
+
+    #[test]
     fn reports_missing_unknown_and_deprecated_keys() {
-        let path = std::env::temp_dir().join(format!(
-            "theme_checker_test_{}_{}.json",
-            std::process::id(),
-            line!()
-        ));
-        fs::write(
-            &path,
-            r##"{"themes":[{"name":"Demo","style":{"background":"#000000","bogus.key":"#ffffff","scrollbar_thumb.background":"#111111","syntax":{"function":"#ffffff"}}}]}"##,
-        )
-        .unwrap();
+        let content = r##"{
+            "name": "Demo Family",
+            "author": "Test",
+            "themes": [{
+                "name": "Demo",
+                "appearance": "dark",
+                "style": {
+                    "background": "#000000",
+                    "bogus.key": "#ffffff",
+                    "scrollbar_thumb.background": "#111111",
+                    "accents": [null, "#123456"],
+                    "players": [{"cursor": "#ffffff", "background": null}],
+                    "syntax": {"function": {"color": "#ffffff", "background_color": "#000000"}}
+                },
+            }],
+        }"##;
 
         let key_sets = KeySets {
             expected_non_syntax: BTreeSet::from(["background".to_string(), "text".to_string()]),
@@ -1058,13 +1132,13 @@ pub normal: Option<ThemeColor>,";
 
         let report = analyze_theme_file(
             Path::new("/"),
-            &path,
+            Path::new("/theme.json"),
+            content,
             &key_sets,
             &expected_syntax,
             DeprecatedMode::Include,
         )
         .unwrap();
-        fs::remove_file(&path).unwrap();
 
         let theme = &report.themes[0];
         assert_eq!(theme.missing_non_syntax, vec!["text".to_string()]);

@@ -17,4 +17,5 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 serde_json_lenient.workspace = true
 theme.workspace = true
+theme_settings.workspace = true
 walkdir.workspace = true

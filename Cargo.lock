@@ -18864,6 +18864,7 @@ dependencies = [
  "serde_json",
  "serde_json_lenient",
  "theme",
+ "theme_settings",
  "walkdir",
 ]
 
