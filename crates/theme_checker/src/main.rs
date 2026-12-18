@@ -31,11 +31,13 @@ static SERDE_RENAME: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid serde rename regex")
 });
 
-static STRUCT_FIELD: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^pub\s+([a-zA-Z0-9_]+)\s*:").expect("valid struct field regex"));
+static STRUCT_FIELD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^pub[ \t]+([a-zA-Z0-9_]+)[ \t]*:").expect("valid struct field regex")
+});
 
-static CORE_SYNTAX_ROW: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\|\s*@([a-z0-9_.]+)\s*\|").expect("valid syntax row regex"));
+static CORE_SYNTAX_ROW: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\|[ \t]*@([a-z0-9_.]+)[ \t]*\|").expect("valid syntax row regex")
+});
 
 static CAPTURE_NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"@([A-Za-z0-9_.]+)").expect("valid capture name regex"));
